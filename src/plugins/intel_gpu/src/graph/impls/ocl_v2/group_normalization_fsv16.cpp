@@ -18,6 +18,53 @@ namespace ov::intel_gpu::ocl {
 namespace {
 
 constexpr size_t fsv = 16;
+// Minimal number of work groups per EU and of items per work item for the split spatial reduction.
+constexpr size_t min_work_groups_per_eu = 4;
+constexpr size_t min_items_per_worker = 16;
+
+size_t get_batch_block_size(const format& fmt) {
+    for (const auto& [dim, block_size] : format::block_sizes(fmt)) {
+        if (dim == 0) {
+            return static_cast<size_t>(block_size);
+        }
+    }
+    return 1;
+}
+
+// Number of neighboring batches of a batch-blocked layout which are processed by one work group, so that the work group
+// accesses contiguous memory. The batch is the innermost index of the second dispatch dimension.
+size_t get_batch_group_size(const format& fmt, size_t feature_num, size_t batch_num, size_t max_wgs) {
+    const size_t data_sets = ceil_div(feature_num, fsv) * batch_num;
+    for (size_t lb = std::min(get_batch_block_size(fmt), max_wgs / fsv); lb > 1; --lb) {
+        if (data_sets % lb == 0) {
+            return lb;
+        }
+    }
+    return 1;
+}
+
+// Batch-blocked layouts are used at large batches with big spatial sizes, where one work group per
+// (batch, feature block) data set does not provide enough parallelism to saturate memory bandwidth.
+// In that case the spatial reduction of each data set is split between several work groups.
+size_t get_spatial_split_num(const layout& in_layout, const device_info& info) {
+    if (in_layout.is_dynamic() || get_batch_block_size(in_layout.format) == 1) {
+        return 1;
+    }
+
+    const auto dims = in_layout.get_padded_dims();
+    const size_t max_wgs = static_cast<size_t>(info.max_work_group_size);
+    const size_t batch_group = get_batch_group_size(in_layout.format, dims[1], dims[0], max_wgs);
+    const size_t work_groups = ceil_div(dims[1], fsv) * dims[0] / batch_group;
+    const size_t workers_per_work_group = max_wgs / fsv / batch_group;
+    const size_t data_set_size = dims[2] * dims[3];
+    const size_t min_work_groups = static_cast<size_t>(info.execution_units_count) * min_work_groups_per_eu;
+
+    size_t split_num = 1;
+    while (work_groups * split_num < min_work_groups && data_set_size / (split_num * 2 * workers_per_work_group) >= min_items_per_worker) {
+        split_num *= 2;
+    }
+    return split_num;
+}
 
 ov::element::Type get_activation_type(const RuntimeParams& params) {
     if (params.get_input_layout(0).data_type == ov::element::f16) {
@@ -42,6 +89,15 @@ bool allow_fused_kernel(const program_node& node) {
     const auto& out_layout = node.get_output_layout(0);
 
     if (in0_layout.data_padding != padding() || out_layout.data_padding != padding()) {
+        return false;
+    }
+
+    // The fused kernel writes the output with the same memory strides as it reads the input.
+    if (in0_layout.format != out_layout.format) {
+        return false;
+    }
+
+    if (get_spatial_split_num(in0_layout, node.get_program().get_engine().get_device_info()) > 1) {
         return false;
     }
 
@@ -73,6 +129,16 @@ public:
         jit.make("NUM_GROUPS", desc->num_groups);
         jit.make("SIMD", get_max_simd_size(params));
         jit.make("FSV", fsv);
+        jit.make("INPUT0_BATCH_BLOCK", get_batch_block_size(params.get_input_layout(0).format));
+        jit.make("OUTPUT_BATCH_BLOCK", get_batch_block_size(params.get_output_layout(0).format));
+        const auto& in_l = params.get_input_layout(0);
+        jit.make("SPATIAL_SPLIT_NUM", get_spatial_split_num(in_l, params.get_device_info()));
+        if (!in_l.is_dynamic()) {
+            // Distance between the partial results of neighboring spatial splits in the internal buffers.
+            jit.make("SPLIT_STRIDE", extract_channel(ChannelName::BATCH, in_l) * extract_channel(ChannelName::FEATURE, in_l));
+        } else {
+            jit.make("SPLIT_STRIDE", 0);
+        }
 
         if (params.is_dynamic()) {
             jit.make("GWS0", "get_global_size(0)");
@@ -85,6 +151,7 @@ public:
 
             jit.make("GWS0", wgs.global[0]);
             jit.make("LWS0", wgs.local[0]);
+            jit.make("LWS1", wgs.local[1]);
             jit.make("SLM_SIZE", wgs.local[0]);
         }
 
@@ -219,6 +286,13 @@ protected:
             }
             wgs.local[0] *= fsv;
             wgs.global[0] = wgs.local[0];
+
+            const auto& in_l = params.get_input_layout(0);
+            if (get_batch_block_size(in_l.format) > 1) {
+                wgs.local[1] = get_batch_group_size(in_l.format, f, b, max_wgs);
+                wgs.local[0] = max_wgs / fsv / wgs.local[1] * fsv;
+                wgs.global[0] = wgs.local[0] * get_spatial_split_num(in_l, params.get_device_info());
+            }
         }};
     }
 };
@@ -330,8 +404,16 @@ protected:
             wgs.local[1] = ceil_div(f, fsv) * b;
             wgs.local[2] = 1;
 
+            // For batch-blocked layouts the batch is the innermost index of global[1], so grouping the batches of one
+            // block in a work group makes it access contiguous memory.
+            size_t max_local0 = max_wgs / fsv;
+            if (get_batch_block_size(ol.format) > 1) {
+                wgs.local[1] = get_batch_group_size(ol.format, f, b, max_wgs);
+                max_local0 /= wgs.local[1];
+            }
+
             size_t divisor = 2;
-            while (wgs.local[0] > (max_wgs / fsv)) {
+            while (wgs.local[0] > max_local0) {
                 if (wgs.global[0] % divisor == 0) {
                     wgs.local[0] = wgs.global[0] / divisor;
                 }
@@ -379,7 +461,8 @@ public:
     std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
         // Use get_max_shape() for upper bounded dynamic shape. This is not called for non upper bounded dynamic shape.
         const auto& shape = params.output_layouts[0].get_partial_shape().get_max_shape();
-        auto buf = BufferDescriptor{shape[0] * align_to(shape[1], fsv), ov::element::f32};
+        const auto split_num = get_spatial_split_num(params.get_input_layout(0), params.get_device_info());
+        auto buf = BufferDescriptor{shape[0] * align_to(shape[1], fsv) * split_num, ov::element::f32};
         return {buf, buf};
     }
 };

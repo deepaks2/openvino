@@ -130,6 +130,13 @@ public:
         for (std::size_t i = 0; i < reference_output.size(); i++) {
             ASSERT_NEAR(output_gpu_mem[i], reference_output[i], 0.0001);
         }
+
+        // Static batch-blocked inputs must be consumed by the fsv16 kernel directly instead of a fallback.
+        const bool is_batch_blocked = in_format_ == format::bs_fs_yx_bsv16_fsv16 || in_format_ == format::bs_fs_yx_bsv32_fsv16;
+        if (is_batch_blocked && in_format_ == out_format_) {
+            const auto impl_info = network_->get_implementation_info("group_normalization_output");
+            ASSERT_NE(impl_info.find("group_norm::fsv16_opt"), std::string::npos) << impl_info;
+        }
     }
 
 private:
@@ -172,6 +179,11 @@ const std::vector<cldnn::format> f_4d_formats {
     format::b_fs_yx_fsv16,
 };
 
+const std::vector<cldnn::format> f_batch_blocked_4d_formats {
+    format::bs_fs_yx_bsv16_fsv16,
+    format::bs_fs_yx_bsv32_fsv16,
+};
+
 const std::vector<cldnn::format> f_planar_5d_formats {
     format::bfzyx,
 };
@@ -210,6 +222,18 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(f_blocked_4d_formats),
         ::testing::Values(padding()),
         ::testing::ValuesIn(f_blocked_4d_formats),
+        ::testing::Values(padding())));
+
+INSTANTIATE_TEST_SUITE_P(
+    GroupNormalizationGPUTest_batch_blocked_layouts_support_4d, GroupNormalizationGPUTest,
+    ::testing::Combine(
+        ::testing::ValuesIn({std::vector<ov::Dimension::value_type>{3, 64, 32, 64}, std::vector<ov::Dimension::value_type>{17, 128, 9, 7},
+                             std::vector<ov::Dimension::value_type>{16, 48, 13, 5}, std::vector<ov::Dimension::value_type>{2, 16, 2175, 1}}),
+        ::testing::ValuesIn(std::vector<size_t>{1, 4, 8}),
+        ::testing::Values(0.0025),
+        ::testing::ValuesIn(f_batch_blocked_4d_formats),
+        ::testing::ValuesIn({padding(), padding({0, 0, 1, 1})}),
+        ::testing::ValuesIn(f_batch_blocked_4d_formats),
         ::testing::Values(padding())));
 
 INSTANTIATE_TEST_SUITE_P(

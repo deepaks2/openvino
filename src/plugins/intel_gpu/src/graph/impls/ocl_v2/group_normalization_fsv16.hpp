@@ -23,10 +23,14 @@ struct GroupNormalizationFsv16Opt : public GroupNormalizationBase {
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         static constexpr std::array supported_input_fmts = {
             format::b_fs_yx_fsv16,
+            format::bs_fs_yx_bsv16_fsv16,
+            format::bs_fs_yx_bsv32_fsv16,
         };
 
         static constexpr std::array supported_output_fmts = {
             format::b_fs_yx_fsv16,
+            format::bs_fs_yx_bsv16_fsv16,
+            format::bs_fs_yx_bsv32_fsv16,
             format::bfyx,
         };
 
@@ -51,6 +55,14 @@ struct GroupNormalizationFsv16Opt : public GroupNormalizationBase {
             if (!fused_ops_are_one_of<eltwise, activation, reorder>(node.get_fused_primitives())) {
                 return false;
             }
+        }
+
+        // Batch-blocked layouts are supported for static shapes only.
+        const auto is_batch_blocked = [](const layout& l) {
+            return one_of(l.format, {format::bs_fs_yx_bsv16_fsv16, format::bs_fs_yx_bsv32_fsv16});
+        };
+        if ((is_batch_blocked(in0_layout) || is_batch_blocked(out_layout)) && (in0_layout.is_dynamic() || out_layout.is_dynamic())) {
+            return false;
         }
 
         constexpr size_t fsv = 16;

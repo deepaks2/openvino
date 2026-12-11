@@ -5,6 +5,23 @@
 #include "include/batch_headers/fetch_data.cl"
 #include "include/batch_headers/sub_group_block_read.cl"
 
+// Maps a data set index to (batch, first feature of the fsv block). For batch-blocked layouts the batch is the
+// innermost index, so concurrently running work groups touch neighboring batch slices of the same memory block.
+#if INPUT0_BATCH_BLOCK > 1
+#define GET_DATA_SET_COORDS(idx, b, f_base)            \
+    const uint b = (idx) % INPUT0_BATCH_NUM;           \
+    const uint f_base = (idx) / INPUT0_BATCH_NUM * FSV
+#else
+#define GET_DATA_SET_COORDS(idx, b, f_base)                                         \
+    const uint INPUT0_ALIGNED_FEATURE_NUM = ALIGN(INPUT0_FEATURE_NUM, FSV);         \
+    const uint b = ((idx) * FSV) / INPUT0_ALIGNED_FEATURE_NUM;                      \
+    const uint f_base = ((idx) * FSV) % INPUT0_ALIGNED_FEATURE_NUM
+#endif
+
+// Distance between two consecutive spatial positions of the same (batch, feature) pair.
+#define INPUT0_YX_STRIDE (FSV * INPUT0_BATCH_BLOCK)
+#define OUTPUT_YX_STRIDE (FSV * OUTPUT_BATCH_BLOCK)
+
 #ifdef GROUP_NORM_KERNEL_FUSED
 REQD_SUB_GROUP_SIZE(SIMD)
 KERNEL(group_norm_fused)(
@@ -24,11 +41,9 @@ KERNEL(group_norm_fused)(
     const uint items_num = data_set_size / workers_per_dataset;
     const uint leftovers = data_set_size - (items_num * workers_per_dataset);
 
-    const uint INPUT0_ALIGNED_FEATURE_NUM = ALIGN(INPUT0_FEATURE_NUM, FSV);
-    const uint b = (data_set_idx * FSV) / INPUT0_ALIGNED_FEATURE_NUM;
-    const uint f_base = (data_set_idx * FSV) % INPUT0_ALIGNED_FEATURE_NUM;
-    const uint data_set_offset = INPUT0_GET_INDEX(b, f_base, 0, 0);
-    const uint input_data_offset = data_set_offset + in_data_set_idx;
+    GET_DATA_SET_COORDS(data_set_idx, b, f_base);
+    const uint worker_idx = in_data_set_idx / FSV;
+    const uint input_data_offset = INPUT0_GET_INDEX(b, f_base, 0, 0) + (in_data_set_idx % FSV) + worker_idx * INPUT0_YX_STRIDE;
 
     __local ACCUMULATOR_TYPE sum_per_feature[SLM_SIZE];
     __local ACCUMULATOR_TYPE sqr_sum_per_feature[SLM_SIZE];
@@ -37,13 +52,13 @@ KERNEL(group_norm_fused)(
     ACCUMULATOR_TYPE sqr_sum = ACCUMULATOR_VAL_ZERO;
 
     for (uint i = 0; i < items_num; ++i) {
-        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[input_data_offset + i * workers_per_dataset * FSV]);
+        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[input_data_offset + i * workers_per_dataset * INPUT0_YX_STRIDE]);
         sum += data;
         sqr_sum += data * data;
     }
 
-    if (in_data_set_idx < leftovers) {
-        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[input_data_offset + items_num * workers_per_dataset * FSV + in_data_set_idx]);
+    if (worker_idx < leftovers) {
+        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[input_data_offset + items_num * workers_per_dataset * INPUT0_YX_STRIDE]);
         sum += data;
         sqr_sum += data * data;
     }
@@ -100,8 +115,7 @@ KERNEL(group_norm_fused)(
     variance = native_powr(variance + TO_ACCUMULATOR_TYPE(EPSILON), -0.5f);
 
     const uint f = f_base + in_data_set_idx % FSV;
-    const uint output_base_offset = OUTPUT_GET_INDEX(b, f_base, 0, 0);
-    const uint output_data_offset = output_base_offset + in_data_set_idx;
+    const uint output_data_offset = OUTPUT_GET_INDEX(b, f_base, 0, 0) + (in_data_set_idx % FSV) + worker_idx * OUTPUT_YX_STRIDE;
     ACTIVATION_TYPE scale_f = TO_ACTIVATION_TYPE(scale[f]);
     ACTIVATION_TYPE bias_f = TO_ACTIVATION_TYPE(bias[f]);
     #define CHUNK_SIZE 8
@@ -109,7 +123,7 @@ KERNEL(group_norm_fused)(
 
     for (uint j = 0; j < (items_num + CHUNK_SIZE - 1) / CHUNK_SIZE; ++j) {
         for (uint i = 0; (i < CHUNK_SIZE) && (i + j * CHUNK_SIZE < items_num); ++i) {
-            input_data[i] = TO_ACTIVATION_TYPE(input[input_data_offset + (i + j * CHUNK_SIZE) * workers_per_dataset * FSV]);
+            input_data[i] = TO_ACTIVATION_TYPE(input[input_data_offset + (i + j * CHUNK_SIZE) * workers_per_dataset * INPUT0_YX_STRIDE]);
             input_data[i] = (input_data[i] - mean) * variance;
         }
 
@@ -121,31 +135,31 @@ KERNEL(group_norm_fused)(
                     const uint y = fused_ops_yx / OUTPUT_SIZE_X;
                     const uint x = fused_ops_yx % OUTPUT_SIZE_X;
                     FUSED_OPS;
-                    output[output_data_offset + (i  + j * CHUNK_SIZE) * workers_per_dataset * FSV] = FUSED_OPS_RESULT;
+                    output[output_data_offset + (i + j * CHUNK_SIZE) * workers_per_dataset * OUTPUT_YX_STRIDE] = FUSED_OPS_RESULT;
                 #else
-                    output[output_data_offset + (i  + j * CHUNK_SIZE) * workers_per_dataset * FSV] = TO_OUTPUT_TYPE(normalized);
+                    output[output_data_offset + (i + j * CHUNK_SIZE) * workers_per_dataset * OUTPUT_YX_STRIDE] = TO_OUTPUT_TYPE(normalized);
                 #endif
             } else {
-                output[output_data_offset + (i  + j * CHUNK_SIZE) * workers_per_dataset * FSV] = OUTPUT_VAL_ZERO;
+                output[output_data_offset + (i + j * CHUNK_SIZE) * workers_per_dataset * OUTPUT_YX_STRIDE] = OUTPUT_VAL_ZERO;
             }
         }
     }
 
-    if (in_data_set_idx < leftovers) {
-        ACTIVATION_TYPE normalized = (TO_ACTIVATION_TYPE(input[input_data_offset + items_num * workers_per_dataset * FSV + in_data_set_idx]) - mean) * variance;
+    if (worker_idx < leftovers) {
+        ACTIVATION_TYPE normalized = (TO_ACTIVATION_TYPE(input[input_data_offset + items_num * workers_per_dataset * INPUT0_YX_STRIDE]) - mean) * variance;
         normalized = normalized * scale_f + bias_f;
         if (f < OUTPUT_FEATURE_NUM) {
             #if HAS_FUSED_OPS
-                const uint fused_ops_yx = items_num * workers_per_dataset + in_data_set_idx;
+                const uint fused_ops_yx = items_num * workers_per_dataset + worker_idx;
                 const uint y = fused_ops_yx / OUTPUT_SIZE_X;
                 const uint x = fused_ops_yx % OUTPUT_SIZE_X;
                 FUSED_OPS;
-                output[output_data_offset + items_num * workers_per_dataset * FSV + in_data_set_idx] = FUSED_OPS_RESULT;
+                output[output_data_offset + items_num * workers_per_dataset * OUTPUT_YX_STRIDE] = FUSED_OPS_RESULT;
             #else
-                output[output_data_offset + items_num * workers_per_dataset * FSV + in_data_set_idx] = TO_OUTPUT_TYPE(normalized);
+                output[output_data_offset + items_num * workers_per_dataset * OUTPUT_YX_STRIDE] = TO_OUTPUT_TYPE(normalized);
             #endif
         } else {
-            output[output_data_offset + items_num * workers_per_dataset * FSV + in_data_set_idx] = OUTPUT_VAL_ZERO;
+            output[output_data_offset + items_num * workers_per_dataset * OUTPUT_YX_STRIDE] = OUTPUT_VAL_ZERO;
         }
     }
 }
@@ -157,6 +171,56 @@ KERNEL(calc_mean_sqr_mean_per_feature)(
     __global ACCUMULATOR_TYPE* internal_mean,
     __global ACCUMULATOR_TYPE* internal_variance
 ) {
+#if INPUT0_BATCH_BLOCK > 1
+    // Batch-blocked layouts: the sub-group lanes handle the features of a block and dimension 1 of the work group handles
+    // neighboring batches, so a work group reads contiguous memory. The spatial reduction of every data set is split
+    // between SPATIAL_SPLIT_NUM work groups which store partial results to be accumulated by the next stage.
+    const uint data_set_idx = get_global_id(1);
+    const uint lane = get_local_id(0) % FSV;
+    const uint split_idx = get_group_id(0);
+    const uint workers_per_dataset = GWS0 / FSV;
+    const uint worker_idx = get_global_id(0) / FSV;
+    const uint data_set_size = INPUT0_SIZE_X * INPUT0_SIZE_Y;
+    const uint padded_data_set_size = (INPUT0_SIZE_X + INPUT0_PAD_BEFORE_SIZE_X + INPUT0_PAD_AFTER_SIZE_X) * (INPUT0_SIZE_Y + INPUT0_PAD_BEFORE_SIZE_Y + INPUT0_PAD_AFTER_SIZE_Y);
+    const uint items_num = padded_data_set_size / workers_per_dataset;
+    const uint leftovers = padded_data_set_size - (items_num * workers_per_dataset);
+
+    GET_DATA_SET_COORDS(data_set_idx, b, f_base);
+    const uint data_set_offset = INPUT0_GET_INDEX(b, f_base, -INPUT0_PAD_BEFORE_SIZE_Y, -INPUT0_PAD_BEFORE_SIZE_X);
+    const uint my_data_offset = data_set_offset + lane + worker_idx * INPUT0_YX_STRIDE;
+
+    ACCUMULATOR_TYPE sum = ACCUMULATOR_VAL_ZERO;
+    ACCUMULATOR_TYPE sqr_sum = ACCUMULATOR_VAL_ZERO;
+
+    for (uint i = 0; i < items_num; ++i) {
+        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[my_data_offset + i * workers_per_dataset * INPUT0_YX_STRIDE]);
+        sum += data;
+        sqr_sum += data * data;
+    }
+
+    if (worker_idx < leftovers) {
+        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[my_data_offset + items_num * workers_per_dataset * INPUT0_YX_STRIDE]);
+        sum += data;
+        sqr_sum += data * data;
+    }
+
+    __local ACCUMULATOR_TYPE sum_per_feature[LWS0 * LWS1];
+    __local ACCUMULATOR_TYPE sqr_sum_per_feature[LWS0 * LWS1];
+    const uint slm_idx = get_local_id(1) * LWS0 + get_local_id(0);
+    sum_per_feature[slm_idx] = sum;
+    sqr_sum_per_feature[slm_idx] = sqr_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (get_local_id(0) < FSV && (f_base + lane) < INPUT0_FEATURE_NUM) {
+        for (uint i = 1; i < LWS0 / FSV; ++i) {
+            sum += sum_per_feature[slm_idx + i * FSV];
+            sqr_sum += sqr_sum_per_feature[slm_idx + i * FSV];
+        }
+        const uint bf = split_idx * SPLIT_STRIDE + b * INPUT0_FEATURE_NUM + f_base + lane;
+        internal_mean[bf] = sum / TO_ACCUMULATOR_TYPE(data_set_size);
+        internal_variance[bf] = sqr_sum / TO_ACCUMULATOR_TYPE(data_set_size);
+    }
+#else
     const uint data_set_idx = get_global_id(1);     // batch * feature split
     const uint in_data_set_idx = get_global_id(0);
     const uint workers_per_dataset = LWS0 / FSV;    // 16 datasets are handled by one local workgroup
@@ -165,11 +229,10 @@ KERNEL(calc_mean_sqr_mean_per_feature)(
     const uint items_num = padded_data_set_size / workers_per_dataset;
     const uint leftovers = padded_data_set_size - (items_num * workers_per_dataset);
 
-    const uint INPUT0_ALIGNED_FEATURE_NUM = ALIGN(INPUT0_FEATURE_NUM, FSV);
-    const uint b = (data_set_idx * FSV) / INPUT0_ALIGNED_FEATURE_NUM;
-    const uint f_base = (data_set_idx * FSV) % INPUT0_ALIGNED_FEATURE_NUM;
+    GET_DATA_SET_COORDS(data_set_idx, b, f_base);
+    const uint worker_idx = in_data_set_idx / FSV;
     const uint data_set_offset = INPUT0_GET_INDEX(b, f_base, -INPUT0_PAD_BEFORE_SIZE_Y, -INPUT0_PAD_BEFORE_SIZE_X);
-    const uint my_data_offset = data_set_offset + in_data_set_idx;
+    const uint my_data_offset = data_set_offset + (in_data_set_idx % FSV) + worker_idx * INPUT0_YX_STRIDE;
 
     __local ACCUMULATOR_TYPE sum_per_feature[SLM_SIZE];
     __local ACCUMULATOR_TYPE sqr_sum_per_feature[SLM_SIZE];
@@ -178,13 +241,13 @@ KERNEL(calc_mean_sqr_mean_per_feature)(
     ACCUMULATOR_TYPE sqr_sum = ACCUMULATOR_VAL_ZERO;
 
     for (uint i = 0; i < items_num; ++i) {
-        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[my_data_offset + i * workers_per_dataset * FSV]);
+        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[my_data_offset + i * workers_per_dataset * INPUT0_YX_STRIDE]);
         sum += data;
         sqr_sum += data * data;
     }
 
-    if (in_data_set_idx < leftovers) {
-        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[my_data_offset + items_num * workers_per_dataset * FSV + in_data_set_idx]);
+    if (worker_idx < leftovers) {
+        ACCUMULATOR_TYPE data = TO_ACCUMULATOR_TYPE(input[my_data_offset + items_num * workers_per_dataset * INPUT0_YX_STRIDE]);
         sum += data;
         sqr_sum += data * data;
     }
@@ -210,6 +273,7 @@ KERNEL(calc_mean_sqr_mean_per_feature)(
         internal_mean[bf] = mean;
         internal_variance[bf] = variance;
     }
+#endif
 }
 #elif GROUP_NORM_KERNEL_GROUP_MEAN_VARIANCE
 REQD_SUB_GROUP_SIZE(SIMD)
@@ -226,8 +290,11 @@ KERNEL(calc_mean_variance_per_group)(
         ACCUMULATOR_TYPE mean_sum = ACCUMULATOR_VAL_ZERO;
         ACCUMULATOR_TYPE variance_sum = ACCUMULATOR_VAL_ZERO;
         for (uint i = 0; i < items_num; ++i) {
-            mean_sum += internal_mean[data_idx + num_workers * i];
-            variance_sum += internal_variance[data_idx + num_workers * i];
+            for (uint split_idx = 0; split_idx < SPATIAL_SPLIT_NUM; ++split_idx) {
+                const uint partial_idx = split_idx * SPLIT_STRIDE + data_idx + num_workers * i;
+                mean_sum += internal_mean[partial_idx];
+                variance_sum += internal_variance[partial_idx];
+            }
         }
 
         ACCUMULATOR_TYPE mean = work_group_reduce_add(mean_sum);
@@ -277,7 +344,7 @@ KERNEL(group_normalization_b_fs_yx_fsv16)(
             output[output_index] = TO_OUTPUT_TYPE(normalized);
         #endif
     } else {
-        #ifdef OUTPUT_LAYOUT_B_FS_YX_FSV16
+        #if defined(OUTPUT_LAYOUT_B_FS_YX_FSV16) || OUTPUT_BATCH_BLOCK > 1
             output[output_index] = OUTPUT_VAL_ZERO;
         #endif
     }

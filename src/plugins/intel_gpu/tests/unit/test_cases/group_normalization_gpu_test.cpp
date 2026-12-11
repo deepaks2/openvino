@@ -14,6 +14,8 @@
 #include "intel_gpu/primitives/permute.hpp"
 #include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/convolution.hpp"
+#include "intel_gpu/primitives/data.hpp"
 #include "openvino/reference/group_normalization.hpp"
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "ocl_v2/group_normalization_ref.hpp"
@@ -326,6 +328,69 @@ TEST(group_normalization, input_bfyx_output_fsv16) {
         ASSERT_NEAR(output_mem_t[i], output_mem_g[i], 0.0001);
     }
 }
+
+// A static GroupNormalization between a permute and a convolution expecting b_fs_yx_fsv16 runs as group_norm::fsv16_opt
+// with the permute writing b_fs_yx_fsv16 directly. Results must match the unoptimized graph.
+class group_normalization_permute_to_fsv16_conv : public ::testing::TestWithParam<bool> {};
+
+TEST_P(group_normalization_permute_to_fsv16_conv, fsv16_opt) {
+    const bool fused_relu = GetParam();
+    auto& engine = get_test_engine();
+
+    const ov::Shape input_shape = {1, 64, 6, 40};
+    const int64_t num_groups = 8;
+    const float epsilon = 1e-5f;
+    auto in_layout = layout{input_shape, data_types::f16, format::bfyx};
+    auto param_layout = layout{ov::Shape{64}, data_types::f16, format::bfyx};
+    auto weights_layout = layout{ov::Shape{32, 64, 1, 1}, data_types::f16, format::bfyx};
+
+    tests::random_generator rg{"group_normalization_permute_to_fsv16_conv"};
+    auto input_mem = engine.allocate_memory(in_layout);
+    auto scale_mem = engine.allocate_memory(param_layout);
+    auto bias_mem = engine.allocate_memory(param_layout);
+    auto weights_mem = engine.allocate_memory(weights_layout);
+    set_values(input_mem, rg.generate_random_1d<ov::float16>(ov::shape_size(input_shape), -1, 1));
+    set_values(scale_mem, rg.generate_random_1d<ov::float16>(64, -1, 1));
+    set_values(bias_mem, rg.generate_random_1d<ov::float16>(64, -1, 1));
+    set_values(weights_mem, rg.generate_random_1d<ov::float16>(32 * 64, -0.125f, 0.125f, 64));
+
+    topology topo;
+    topo.add(input_layout("input", in_layout));
+    topo.add(data("scale", scale_mem));
+    topo.add(data("bias", bias_mem));
+    topo.add(data("weights", weights_mem));
+    topo.add(permute("permute", input_info("input"), {0, 1, 3, 2}));
+    topo.add(group_normalization("gn", input_info("permute"), input_info("scale"), input_info("bias"), num_groups, epsilon));
+    std::string gn_out = "gn";
+    if (fused_relu) {
+        topo.add(activation("relu", input_info("gn"), activation_func::relu));
+        gn_out = "relu";
+    }
+    topo.add(convolution("conv", input_info(gn_out), "weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+    topo.add(reorder("output", input_info("conv"), format::bfyx, data_types::f32));
+
+    auto run = [&](bool optimize) {
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(optimize));
+        network net(engine, topo, config);
+        net.set_input_data("input", input_mem);
+        auto outputs = net.execute();
+        if (optimize) {
+            EXPECT_EQ(net.get_primitive("gn")->get_output_layout().format, format::b_fs_yx_fsv16);
+            EXPECT_NE(net.get_implementation_info("gn").find("group_norm::fsv16_opt"), std::string::npos) << net.get_implementation_info("gn");
+        }
+        cldnn::mem_lock<float, mem_lock_type::read> lock(outputs.at("output").get_memory(), get_test_stream());
+        return std::vector<float>(lock.begin(), lock.end());
+    };
+    const auto ref = run(false);
+    const auto opt = run(true);
+    ASSERT_EQ(ref.size(), opt.size());
+    for (size_t i = 0; i < ref.size(); i++) {
+        ASSERT_NEAR(opt[i], ref[i], 1e-2f) << "index " << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, group_normalization_permute_to_fsv16_conv, ::testing::Bool());
 
 TEST(group_normalization, basic_b_fs_yx_fsv16) {
     auto& engine = get_test_engine();

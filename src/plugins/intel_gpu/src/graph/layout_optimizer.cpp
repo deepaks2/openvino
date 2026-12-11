@@ -1685,6 +1685,20 @@ format layout_optimizer::get_preferred_format(program_node& node) {
                 expected = format::any;
             }
         }
+    } else if (node.is_type<group_normalization>()) {
+        // A static GroupNormalization between a permute and convolutions expecting b_fs_yx_fsv16 runs as
+        // group_norm::fsv16_opt instead of producing bfyx: the b_fs_yx_fsv16 reorder moves to the permute output, where it
+        // is fused into the permute or shared with other blocked users, and the reorder in front of the convolutions goes.
+        const auto& in_layout = node.get_input_layout(0);
+        const bool static_4d = !node.is_dynamic() && in_layout.is_static() && in_layout.get_rank() == 4 && output_layout.get_rank() == 4;
+        const bool from_permute = node.get_dependency(0).is_type<permute>();
+        const auto& users = node.get_users();
+        const bool to_fsv16_convs = !users.empty() && std::all_of(users.begin(), users.end(), [this](program_node* user) {
+            return user->is_type<convolution>() && get_preferred_format(*user) == format::b_fs_yx_fsv16;
+        });
+        if (static_4d && from_permute && to_fsv16_convs && (in_layout.data_type == data_types::f16 || in_layout.data_type == data_types::f32)) {
+            expected = format::b_fs_yx_fsv16;
+        }
     } else if (node.is_type<arg_max_min>()) {
         // Set default format for issue 92967/98750
         // TODO: will remove when arg_max_min_ref supports blocked format

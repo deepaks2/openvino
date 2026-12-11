@@ -45,6 +45,11 @@ struct SDPAImplementationManager : public ImplementationManager {
             return false;
         }
 
+        if (node.as<scaled_dot_product_attention>().get_primitive()->kv_segments > 1) {
+            GPU_DEBUG_TRACE_DETAIL << "onednn::sdpa validate_impl: multi-segment K/V" << std::endl;
+            return false;
+        }
+
         if (node.has_fused_primitives()) {
             GPU_DEBUG_TRACE_DETAIL << "onednn::sdpa validate_impl: has fused primitives" << std::endl;
             return false;

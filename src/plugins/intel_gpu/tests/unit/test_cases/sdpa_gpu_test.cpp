@@ -931,6 +931,121 @@ TEST(sdpa_gpu_noncausal_tail, dynamic_mask_8q_1kv_300q_1100kv_d512) {
     run_sdpa_noncausal_vs_ref(8, 1, 300, 1100, 512, true, true);
 }
 
+// Multi-KV segments (op::MultiKVSDPA, sdpa_ocl only): out = sum_s SDPA(Q, K_s, V_s), each segment with its own softmax,
+// against the sum of host references. Segment 0 may have a per-key mask; the others ignore the mask, as MultiKVSDPAFusion
+// only puts a tensor mask on segment 0. Key counts end inside a subgroup (77, 2) and below one key tile (16, 2).
+static void run_sdpa_multi_kv_vs_ref(int num_heads, int seq_q, const std::vector<int>& seg_lens, int head_size, bool with_mask) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "multi-KV SDPA runs on the XMX sdpa_ocl kernel only";
+    }
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+
+    const size_t segs = seg_lens.size();
+    auto q_data = rg.generate_random_1d<ov::float16>(static_cast<size_t>(num_heads) * seq_q * head_size, -4.0f, 4.0f);
+    std::vector<std::vector<ov::float16>> k_data(segs), v_data(segs);
+    for (size_t s = 0; s < segs; ++s) {
+        k_data[s] = rg.generate_random_1d<ov::float16>(static_cast<size_t>(num_heads) * seg_lens[s] * head_size, -1.0f, 1.0f);
+        v_data[s] = rg.generate_random_1d<ov::float16>(static_cast<size_t>(num_heads) * seg_lens[s] * head_size, -1.0f, 1.0f);
+    }
+    // Per-key mask of segment 0 with fully masked keys, as the action segment of the UnifoLM denoiser.
+    auto mask_data = rg.generate_random_1d<ov::float16>(static_cast<size_t>(seg_lens[0]), -2.0f, 0.0f);
+    for (size_t i = 0; i < mask_data.size(); i += 3)
+        mask_data[i] = ov::float16(-65504.0f);
+
+    // Q / K / V are [batch, seq, heads, head] in memory, read with order {0, 2, 1, 3}.
+    auto bshd = [&](int len) {
+        return layout({1, len, num_heads, head_size}, data_types::f16, format::bfyx);
+    };
+    const layout mask_layout({1, 1, 1, seg_lens[0]}, data_types::f16, format::bfyx);
+    auto q_mem = engine.allocate_memory(bshd(seq_q));
+    set_values(q_mem, q_data);
+    std::vector<memory::ptr> k_mem(segs), v_mem(segs);
+    for (size_t s = 0; s < segs; ++s) {
+        k_mem[s] = engine.allocate_memory(bshd(seg_lens[s]));
+        v_mem[s] = engine.allocate_memory(bshd(seg_lens[s]));
+        set_values(k_mem[s], k_data[s]);
+        set_values(v_mem[s], v_data[s]);
+    }
+    auto mask_mem = engine.allocate_memory(mask_layout);
+    set_values(mask_mem, mask_data);
+
+    topology topo;
+    topo.add(input_layout("q", bshd(seq_q)));
+    topo.add(input_layout("mask", mask_layout));
+    for (size_t s = 0; s < segs; ++s) {
+        topo.add(input_layout("k" + std::to_string(s), bshd(seg_lens[s])));
+        topo.add(input_layout("v" + std::to_string(s), bshd(seg_lens[s])));
+    }
+    std::vector<input_info> inputs = {input_info("q"), input_info("k0"), input_info("v0"), input_info("mask")};
+    for (size_t s = 1; s < segs; ++s) {
+        inputs.emplace_back("k" + std::to_string(s));
+        inputs.emplace_back("v" + std::to_string(s));
+    }
+    const std::vector<int64_t> order{0, 2, 1, 3};
+    auto prim = scaled_dot_product_attention("sdpa", inputs, false, -1, order, order, order, {0, 1, 2, 3}, {}, false, false, segs);
+    if (!with_mask) {
+        prim.attn_mask_val = 0.0f;
+    }
+    topo.add(prim);
+    topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f16));
+
+    ExecutionConfig cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
+    net->set_input_data("q", q_mem);
+    net->set_input_data("mask", mask_mem);
+    for (size_t s = 0; s < segs; ++s) {
+        net->set_input_data("k" + std::to_string(s), k_mem[s]);
+        net->set_input_data("v" + std::to_string(s), v_mem[s]);
+    }
+    auto out_mem = net->execute().at("result").get_memory();
+    const ov::Shape out_shape{1, size_t(num_heads), size_t(seq_q), size_t(head_size)};
+    ASSERT_EQ(out_mem->get_layout().get_shape(), out_shape);
+
+    auto to_bhsd = [&](const std::vector<ov::float16>& data, int len) {
+        return sdpa_bshd_to_bhsd(sdpa_to_float(data), ov::Shape{1, size_t(len), size_t(num_heads), size_t(head_size)});
+    };
+    const auto qf = to_bhsd(q_data, seq_q);
+    std::vector<float> ref(ov::shape_size(out_shape), 0.0f);
+    for (size_t s = 0; s < segs; ++s) {
+        const ov::Shape kv_shape{1, size_t(num_heads), size_t(seg_lens[s]), size_t(head_size)};
+        const bool seg_mask = with_mask && s == 0;
+        const auto seg_ref = sdpa_host_reference(qf,
+                                                 out_shape,
+                                                 to_bhsd(k_data[s], seg_lens[s]),
+                                                 kv_shape,
+                                                 to_bhsd(v_data[s], seg_lens[s]),
+                                                 kv_shape,
+                                                 seg_mask ? sdpa_to_float(mask_data) : std::vector<float>{},
+                                                 mask_layout.get_shape(),
+                                                 false,
+                                                 nullptr);
+        for (size_t i = 0; i < ref.size(); ++i)
+            ref[i] += seg_ref[i];
+    }
+    const auto diff = sdpa_compare_with_reference(ref, sdpa_to_float<ov::float16>(out_mem));
+    ASSERT_FALSE(diff.has_nan) << "NaN in the output or the reference";
+    ASSERT_LE(diff.max_abs_err, 8e-3f) << "multi-KV SDPA vs the sum of host references: max abs error at index " << diff.max_abs_idx;
+}
+
+TEST(sdpa_gpu_multi_kv, static_4seg_mask_8h_300q_d64) {
+    run_sdpa_multi_kv_vs_ref(8, 300, {256, 77, 16, 2}, 64, true);
+}
+
+TEST(sdpa_gpu_multi_kv, static_4seg_8h_300q_d64) {
+    run_sdpa_multi_kv_vs_ref(8, 300, {256, 77, 16, 2}, 64, false);
+}
+
+TEST(sdpa_gpu_multi_kv, static_2seg_mask_5h_77q_d64) {
+    run_sdpa_multi_kv_vs_ref(5, 77, {16, 77}, 64, true);
+}
+
+TEST(sdpa_gpu_multi_kv, static_3seg_4h_1100q_d64) {
+    run_sdpa_multi_kv_vs_ref(4, 1100, {2, 333, 16}, 64, false);
+}
+
 // Plain-SDPA decode (one query; Xe2 f16: solve_plain_decode_tiling()) element-wise against the host reference: key counts
 // ending inside a workgroup key tile and inside a subgroup's keys, fewer keys than one subgroup tile, GQA ratios 4 and 7,
 // heads 64 / 72 (unaligned) / 80 / 128 / 256 / 512, static and dynamic, with and without a mask.

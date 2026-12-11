@@ -331,6 +331,27 @@ Every other device and head runs `sdpa_opt`, and a static rank-3 op on xe_hpg is
     single-token stage (`V_TRANSPOSED_READ`).
   - Where no `sdpa_ocl` stage is staged, the opt kernels read any V order as a strided V (`V_HEAD_STRIDED`).
 
+### Multi-KV segments
+
+`MultiKVSDPAFusion` rewrites a sum of SDPAs that share Q (`Add(... [Reshape](SDPA(Q, K_s, V_s, mask_s)) ...)`, 2 to 4
+of them) into one `op::MultiKVSDPA`. Its primitive is a plain SDPA with `kv_segments > 1`, and the K_s / V_s pairs of
+segments 1.. are appended after every other input. The kernel computes `sum_s softmax(Q K_s^T) V_s`: each segment keeps
+its own softmax, so this is not attention over the concatenated keys. The UnifoLM denoiser's cross-attention has four
+segments (text 77, image 16, state 2 and action 256 keys, the last with a per-key mask), and the fusion also drops the
+three Adds.
+
+- The key loop runs once per segment, in a segment loop around it. `KV_SEG_PICK()` selects the segment's K / V
+  pointers, strides, offsets and static key count (`KV_SEG{n}_LEN`). The running max, the sums and `A_tile` are reset
+  per segment, and each normalized segment output is added to an f32 accumulator. The output is rounded to f16 once,
+  where the unfused graph rounds every SDPA and every Add.
+- Only segment 0 reads the mask (`SEG_MASKED`). The fusion puts the one tensor-masked SDPA first. A scalar constant
+  mask on the other segments is dropped, because a constant shift does not change a softmax.
+- The tiling is the one chosen for segment 0. `CAUSAL_TILE_SKIP` is forced on, so key subgroups and S*V blocks past a
+  short segment's key count are skipped.
+- `multi_kv_supported()` requires static shapes, SG16, f16 K / V of the same format in every segment with no padding,
+  and no causal mask, compression, sink or transposed V. The fusion runs only where `sdpa_ocl` is selected (XMX, f16
+  inference, `get_enable_sdpa_micro()`). `sdpa_ref` and oneDNN reject `kv_segments > 1`.
+
 ### Paged-attention MIXED: current tokens from Kc/Vc
 
 With `PA_CUR_KV_F16`, the MIXED kernel reads the keys `[0, past_len)` from the cache and the new keys `[past_len, k)`

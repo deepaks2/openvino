@@ -42,7 +42,8 @@ struct scaled_dot_product_attention : public primitive_base<scaled_dot_product_a
                                  const std::vector<int64_t>& output_transpose_order = {},
                                  const QuantizationAttributes& quantization_attributes = {},
                                  bool is_kv_compressed = false,
-                                 bool causal_lower_right = false)
+                                 bool causal_lower_right = false,
+                                 size_t kv_segments = 1)
         : primitive_base(id, inputs)
         , is_causal(is_causal)
         , causal_lower_right(causal_lower_right)
@@ -52,8 +53,9 @@ struct scaled_dot_product_attention : public primitive_base<scaled_dot_product_a
         , input_q_transpose_order(input_q_transpose_order)
         , input_k_transpose_order(input_k_transpose_order)
         , input_v_transpose_order(input_v_transpose_order)
-        , output_transpose_order(output_transpose_order) {
-            auto data_inputs_num = inputs.size();
+        , output_transpose_order(output_transpose_order)
+        , kv_segments(kv_segments) {
+            auto data_inputs_num = inputs.size() - get_extra_kv_inputs_num();
             if (indirect_axis != -1) {
                 data_inputs_num--;
             }
@@ -87,6 +89,11 @@ struct scaled_dot_product_attention : public primitive_base<scaled_dot_product_a
 
     int64_t sliding_window = 0;
 
+    // Number of K/V segments that share Q: the output is the sum of one independent attention per segment,
+    // sum_i softmax(Q*K_i^T*scale + mask_i)*V_i. Segment 0 is K/V (inputs 1, 2) with the mask; the K/V of segments
+    // 1..kv_segments-1 are appended after every other input, as K_i, V_i pairs. Only segment 0 has a mask.
+    size_t kv_segments = 1;
+
     std::optional<float> attn_mask_val;
     std::optional<float> scale_val;
 
@@ -111,6 +118,7 @@ struct scaled_dot_product_attention : public primitive_base<scaled_dot_product_a
             seed = hash_combine(seed, scale_val.value());
         }
         seed = hash_combine(seed, sliding_window);
+        seed = hash_combine(seed, kv_segments);
         seed = hash_combine(seed, is_kv_compressed);
         seed = hash_range(seed, quantization_attributes.scales_zp_output_order.begin(), quantization_attributes.scales_zp_output_order.end());
         seed = hash_range(seed, quantization_attributes.group_sizes.begin(), quantization_attributes.group_sizes.end());
@@ -143,6 +151,7 @@ struct scaled_dot_product_attention : public primitive_base<scaled_dot_product_a
                attn_mask_val == rhs_casted.attn_mask_val &&
                scale_val == rhs_casted.scale_val &&
                sliding_window == rhs_casted.sliding_window &&
+               kv_segments == rhs_casted.kv_segments &&
                is_kv_compressed == rhs_casted.is_kv_compressed &&
                quantization_attributes.scales_zp_output_order == rhs_casted.quantization_attributes.scales_zp_output_order &&
                quantization_attributes.output_storage_type == rhs_casted.quantization_attributes.output_storage_type &&
@@ -158,6 +167,7 @@ struct scaled_dot_product_attention : public primitive_base<scaled_dot_product_a
         ob << is_causal;
         ob << causal_lower_right;
         ob << sliding_window;
+        ob << kv_segments;
         ob << is_kv_compressed;
         ob << has_attn_mask_input;
         ob << has_scale_input;
@@ -189,6 +199,7 @@ struct scaled_dot_product_attention : public primitive_base<scaled_dot_product_a
         ib >> is_causal;
         ib >> causal_lower_right;
         ib >> sliding_window;
+        ib >> kv_segments;
         ib >> is_kv_compressed;
         ib >> has_attn_mask_input;
         ib >> has_scale_input;
@@ -215,6 +226,11 @@ struct scaled_dot_product_attention : public primitive_base<scaled_dot_product_a
         ib >> make_data(&quantization_attributes.output_storage_type, sizeof(quantization_attributes.output_storage_type));
         ib >> quantization_attributes.scales_zp_output_order;
         ib >> quantization_attributes.group_sizes;
+    }
+
+    // The K/V inputs of segments 1..kv_segments-1, after every other input.
+    size_t get_extra_kv_inputs_num() const {
+        return 2 * (kv_segments - 1);
     }
 
     size_t get_compression_scales_inputs_num() const {

@@ -41,6 +41,8 @@ struct SDPAOpt : public ImplementationManager {
     // (with a single-element mask allowed; a one-query op also needs sdpa_ocl_plain_single_token_ok()).
     [[nodiscard]] static bool sdpa_ocl_serves_op(const kernel_impl_params& params, bool allow_scalar_mask);
     [[nodiscard]] static bool has_per_channel_compressed_kv(const kernel_impl_params& params);
+    // An op with several K/V segments runs on the static sdpa_ocl prefill stage only, no other stage sums segments.
+    [[nodiscard]] static bool multi_kv_segments_supported(const kernel_impl_params& params);
     // Per-channel compressed KV has one reader among these stages, sdpa_ocl, so it is admitted only where sdpa_ocl serves
     // the op (sdpa_ocl_serves_op() without a single-element mask); SDPARef takes it everywhere else.
     [[nodiscard]] static bool per_channel_kv_on_dpas_lane(const kernel_impl_params& params);
@@ -56,6 +58,10 @@ struct SDPAOpt : public ImplementationManager {
             return one_of(dt, supported_precisions);
         };
         auto p = node.get_kernel_impl_params();
+        // Several K/V segments (op::MultiKVSDPA): only the static sdpa_ocl prefill kernel sums them.
+        if (desc->kv_segments > 1) {
+            return multi_kv_segments_supported(*p);
+        }
         const bool per_channel_kv = has_per_channel_compressed_kv(*p);
         // The GQA decomposition stores a 4-bit per-channel cache as u8 (two nibbles per byte).
         const auto is_supported_kv_precision = [&is_supported_precision, per_channel_kv](const ov::element::Type& dt) {

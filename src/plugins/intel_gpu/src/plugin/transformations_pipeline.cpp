@@ -141,6 +141,7 @@
 #include "plugin/transformations/remove_fq_before_dw_conv.hpp"
 #include "plugin/transformations/sink_reshape.hpp"
 #include "plugin/transformations/transpose_fusion.hpp"
+#include "plugin/transformations/multi_kv_sdpa_fusion.hpp"
 #include "plugin/transformations/sdpa_transpose_fusion.hpp"
 #include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
 #include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
@@ -2066,6 +2067,13 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (!has_shared_kv_cache_vars(func)) {
             auto kv_cache_compression_dt = config.get_kv_cache_precision();
             manager.register_pass<ov::intel_gpu::KVCacheCompression>(kv_cache_compression_dt, device_info.supports_immad);
+        }
+
+        // Sum of attentions sharing Q (one per K/V segment) -> one sdpa_ocl kernel with a softmax per segment, which
+        // needs the SG16 kernels of xe_hpc and later.
+        if (cldnn::paged_attention::sdpa_ocl_selected(device_info) && device_info.arch >= cldnn::gpu_arch::xe_hpc && config.get_enable_sdpa_micro() &&
+            config.get_inference_precision() == ov::element::f16) {
+            manager.register_pass<ov::intel_gpu::MultiKVSDPAFusion>();
         }
 
         manager.register_pass<ov::intel_gpu::ConvertConvolutionToInternal>();

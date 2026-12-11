@@ -1362,6 +1362,15 @@ struct jit_inputs {
     pa_cache_desc cache;
 };
 
+// Input index of segment `seg`'s K (V is the next input) of a multi-KV SDPA, seg >= 1: the pairs follow the data inputs.
+size_t extra_kv_input_idx(const kernel_impl_params& params, size_t seg) {
+    return get_data_inputs_num(*params.typed_desc<scaled_dot_product_attention>()) + 2 * (seg - 1);
+}
+
+size_t kv_segments(const kernel_impl_params& params) {
+    return params.is_type<paged_attention>() ? 1 : params.typed_desc<scaled_dot_product_attention>()->kv_segments;
+}
+
 jit_inputs make_jit_inputs(const kernel_impl_params& params, bool is_prefill) {
     auto config = make_sdpa_configuration(params);
     const bool is_pa = config.is_paged_attention;
@@ -1470,7 +1479,10 @@ void add_prefill_pipeline_jit(JitConstants& jit, const jit_inputs& in) {
     // Not taken by the plain decode tiling (one query: nothing to skip but the keys past the last one); the plain d_max 64
     // tiling takes the KQ branch but not the causal skip, the plain d_max 512 tilings neither (causal_skip_off).
     const bool causal_skip = in.config.is_causal && in.problem.d_max >= 128 && !t.causal_skip_off;
-    const int tile_skip = ((causal_skip || noncausal_kq_branch) && t.prefill_pipeline && !t.plain_decode) ? 1 : 0;
+    // A multi-KV SDPA runs every segment on segment 0's key tile, which can be far longer than a short segment: it takes
+    // both skips (KQ and S*V) past each segment's last key.
+    const bool multi_kv = kv_segments(in.params) > 1;
+    const int tile_skip = (((causal_skip || noncausal_kq_branch) && t.prefill_pipeline && !t.plain_decode) || multi_kv) ? 1 : 0;
     jit.make("CAUSAL_TILE_SKIP", env_int("SDPA_OCL_CAUSAL_SKIP", tile_skip));
 }
 
@@ -1555,8 +1567,15 @@ void add_tensor_block_io_jit(JitConstants& jit, const jit_inputs& in) {
     // f16 K/V only: the i8 cache takes the 8-bit paths below. A transposed V has its own reader (v_tile_t), so only K
     // decides; the V prefetches and wide V reads stay off for it (they read the [key][value] surface).
     const bool v_t = SDPABase::has_transposed_v(in.params);
-    const bool kv_aligned = block2d_layout_ok(in.k, in.ldk) && (v_t || block2d_layout_ok(in.v, in.ldv));
-    const bool kv_fixup_ok = block2d_layout_fixup_ok(in.k, in.ldk) && (v_t || block2d_layout_fixup_ok(in.v, in.ldv));
+    bool kv_aligned = block2d_layout_ok(in.k, in.ldk) && (v_t || block2d_layout_ok(in.v, in.ldv));
+    bool kv_fixup_ok = block2d_layout_fixup_ok(in.k, in.ldk) && (v_t || block2d_layout_fixup_ok(in.v, in.ldv));
+    // A multi-KV SDPA reads every segment through the same path.
+    for (size_t seg = 1; seg < kv_segments(in.params); ++seg) {
+        const auto& k = in.params.input_layouts[extra_kv_input_idx(in.params, seg)];
+        const auto& v = in.params.input_layouts[extra_kv_input_idx(in.params, seg) + 1];
+        kv_aligned = kv_aligned && block2d_layout_ok(k, in.ldk) && block2d_layout_ok(v, in.ldv);
+        kv_fixup_ok = kv_fixup_ok && block2d_layout_fixup_ok(k, in.ldk) && block2d_layout_fixup_ok(v, in.ldv);
+    }
     const int kv_2d = block2d_env_int("SDPA_OCL_KV_2D", (!in.config.is_kv_compressed && (kv_aligned || kv_fixup_ok)) ? 1 : 0, allowed);
     jit.make("USE_2D_BLOCK_IO_KV", kv_2d);
     jit.make("BLOCK2D_KV_BASE_FIXUP", (kv_2d && !kv_aligned) ? 1 : 0);
@@ -1961,6 +1980,20 @@ void add_strides_jit(JitConstants& jit, const jit_inputs& in) {
         jit.add(convert_strides("MSK", "INPUT3", {0, 1, 2, 3}, true));
         jit.add(unit_parameters("MSK"));
     }
+
+    // Multi-KV segments 1..: their K/V pitches, base offsets and (static) key counts; segment 0 is K / V above.
+    const size_t segments = kv_segments(in.params);
+    jit.make("KV_SEGS", segments);
+    for (size_t seg = 1; seg < segments; ++seg) {
+        const auto k_input = "INPUT" + std::to_string(extra_kv_input_idx(in.params, seg));
+        const auto v_input = "INPUT" + std::to_string(extra_kv_input_idx(in.params, seg) + 1);
+        const auto n = std::to_string(seg);
+        jit.add(convert_strides("KEY" + n, k_input, k_order));
+        jit.add(convert_strides("VAL" + n, v_input, v_order));
+        jit.make("KEY" + n + "_OFFSET", k_input + "_OFFSET");
+        jit.make("VAL" + n + "_OFFSET", v_input + "_OFFSET");
+        jit.make("KV_SEG" + n + "_LEN", get_seq_length(in.params.input_layouts[extra_kv_input_idx(in.params, seg)], k_order));
+    }
 }
 
 void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTilingInfo& info) {
@@ -2125,6 +2158,36 @@ bool per_channel_kv_supported(const kernel_impl_params& params) {
 }
 }  // namespace
 
+namespace {
+// A multi-KV SDPA (kv_segments > 1): static, plain, non-causal, uncompressed f16 on SG16 without a sink or a transposed
+// V, every extra segment an unpadded K / V of segment 0's type and format (the kernel's KV_SEGS #error).
+bool multi_kv_supported(const kernel_impl_params& params) {
+    const auto desc = params.typed_desc<scaled_dot_product_attention>();
+    if (desc->kv_segments > 4 || params.is_dynamic() || desc->is_causal || desc->is_kv_compressed || desc->has_sink_input ||
+        SDPABase::has_transposed_v(params) || get_subgroup_size(params.get_device_info().arch) != 16) {
+        return false;
+    }
+    const auto& k0 = params.input_layouts[1];
+    const auto& v0 = params.input_layouts[2];
+    if (k0.data_type != ov::element::f16 || v0.data_type != ov::element::f16) {
+        return false;
+    }
+    for (size_t seg = 1; seg < desc->kv_segments; ++seg) {
+        const size_t idx = extra_kv_input_idx(params, seg);
+        if (idx + 1 >= params.input_layouts.size()) {
+            return false;
+        }
+        const auto& k = params.input_layouts[idx];
+        const auto& v = params.input_layouts[idx + 1];
+        if (k.data_type != k0.data_type || v.data_type != v0.data_type || k.format != k0.format || v.format != v0.format || !layout_unpadded(k) ||
+            !layout_unpadded(v)) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
+
 bool SDPAOclGenerator::supported(const kernel_impl_params& params_in) {
     const SDPACanonicalParams canonical(params_in);
     const auto& params = canonical.get();
@@ -2197,6 +2260,9 @@ bool SDPAOclGenerator::supported(const kernel_impl_params& params_in) {
     }
 
     const auto desc = params.typed_desc<scaled_dot_product_attention>();
+    if (desc->kv_segments > 1 && !multi_kv_supported(params)) {
+        return false;
+    }
     if (desc->is_kv_compressed && SDPABase::has_per_channel_compressed_kv(params)) {
         return per_channel_kv_supported(params);
     }
@@ -2299,6 +2365,11 @@ Arguments SDPAOclGenerator::get_arguments_desc(const kernel_impl_params& params_
         args.push_back({ArgumentDescriptor::Types::INPUT, ScaledDotProductAttentionInputIdx::QUERY});  // Q
         args.push_back({ArgumentDescriptor::Types::INPUT, ScaledDotProductAttentionInputIdx::VALUE});  // V
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});                                        // A
+        for (size_t seg = 1; seg < kv_segments(params); ++seg) {
+            const auto idx = static_cast<uint32_t>(extra_kv_input_idx(params, seg));
+            args.push_back({ArgumentDescriptor::Types::INPUT, idx});      // K<seg>
+            args.push_back({ArgumentDescriptor::Types::INPUT, idx + 1});  // V<seg>
+        }
 
         // No mask under is_causal, as in add_mask_jit().
         const uint32_t attn_mask_idx = ScaledDotProductAttentionInputIdx::ATTN_MASK;

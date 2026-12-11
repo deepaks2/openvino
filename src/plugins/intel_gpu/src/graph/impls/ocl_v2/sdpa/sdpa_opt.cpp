@@ -238,6 +238,9 @@ public:
                     GPU_DEBUG_TRACE_DETAIL << "add stage for sdpa_ocl non-dynamic with prefill_stage \n";
                     add_stage(ocl_multi_tokens, params);
                     // add_stage() swallows a codegen failure; fall back to the opt kernel then.
+                    OPENVINO_ASSERT(has_stage(ocl_multi_tokens) || params.typed_desc<scaled_dot_product_attention>()->kv_segments == 1,
+                                    "[GPU] SDPA: no sdpa_ocl kernel for the multi-segment K/V op ",
+                                    params.desc->id);
                     if (!has_stage(ocl_multi_tokens)) {
                         GPU_DEBUG_TRACE_DETAIL << "fail to create sdpa_ocl kernel, fallback to regular_multi_tokens for prefill \n";
                         add_stage(regular_multi_tokens, params);
@@ -410,6 +413,14 @@ bool SDPAOpt::dpas_lane_op_supported(const RuntimeParams& params, bool allow_sca
     (void)allow_scalar_mask;
     return false;
 #endif
+}
+
+bool SDPAOpt::multi_kv_segments_supported(const RuntimeParams& params) {
+    if (params.is_dynamic()) {
+        return false;
+    }
+    const auto canonical = SDPABase::requires_shape_canonicalization(params) ? SDPABase::static_canonicalize_shapes(params) : params;
+    return use_multi_token_rows(canonical) && sdpa_ocl_serves_op(params, true);
 }
 
 bool SDPAOpt::sdpa_ocl_serves_op(const RuntimeParams& params, bool allow_scalar_mask) {

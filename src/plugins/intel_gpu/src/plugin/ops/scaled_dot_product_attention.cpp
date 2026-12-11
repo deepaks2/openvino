@@ -7,6 +7,7 @@
 
 #include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
+#include "intel_gpu/op/multi_kv_sdpa.hpp"
 
 #include "openvino/op/constant.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -19,6 +20,7 @@ namespace op {
 namespace internal {
 using SDPA = ov::intel_gpu::op::SDPA;
 using IndirectSDPA = ov::intel_gpu::op::IndirectSDPA;
+using MultiKVSDPA = ov::intel_gpu::op::MultiKVSDPA;
 }  // namespace internal
 }  // namespace op
 }  // namespace ov
@@ -204,8 +206,47 @@ static void CreateIndirectSDPAOp(ProgramBuilder& p, const std::shared_ptr<ov::op
     p.add_primitive(*op, sdpa_prim);
 }
 
+static void CreateMultiKVSDPAOp(ProgramBuilder& p, const std::shared_ptr<ov::op::internal::MultiKVSDPA>& op) {
+    auto inputs = p.GetInputInfo(op);
+    auto layerName = layer_type_name_ID(op);
+
+    auto scalar_scale = GetScalarConstInput(op, scale_idx);
+    auto scalar_attn_mask = GetScalarConstInput(op, mask_idx);
+
+    ReshapeInput(p, op, inputs);
+
+    std::vector<std::vector<int64_t>> transpose_orders(4);
+    GetNewOrder(p, op, transpose_orders);
+
+    const auto kv_segments = op->get_kv_segments();
+    validate_inputs_count(op, {ov::op::internal::MultiKVSDPA::data_inputs_num + 2 * (kv_segments - 1)});
+
+    auto sdpa_prim = cldnn::scaled_dot_product_attention(layerName,
+                                                         inputs,
+                                                         false,
+                                                         -1,
+                                                         transpose_orders[0],
+                                                         transpose_orders[1],
+                                                         transpose_orders[2],
+                                                         transpose_orders[3],
+                                                         {},
+                                                         false,
+                                                         false,
+                                                         kv_segments);
+    if (scalar_scale) {
+        sdpa_prim.scale_val = scalar_scale->cast_vector<float>()[0];
+    }
+
+    if (scalar_attn_mask) {
+        sdpa_prim.attn_mask_val = scalar_attn_mask->cast_vector<float>()[0];
+    }
+
+    p.add_primitive(*op, sdpa_prim);
+}
+
 REGISTER_FACTORY_IMPL(internal, SDPA);
 REGISTER_FACTORY_IMPL(internal, IndirectSDPA);
+REGISTER_FACTORY_IMPL(internal, MultiKVSDPA);
 REGISTER_FACTORY_IMPL(v13, ScaledDotProductAttention);
 
 }  // namespace ov::intel_gpu

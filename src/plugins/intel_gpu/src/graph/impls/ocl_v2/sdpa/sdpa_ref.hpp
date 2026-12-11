@@ -28,6 +28,9 @@ struct SDPARef : public ImplementationManager {
         // stores a 4-bit one as u8 bytes of two nibbles; per-channel = the head dim is not grouped, see
         // SDPABase::has_per_channel_compressed_kv()).
         const auto desc = node.as<scaled_dot_product_attention>().get_primitive();
+        if (desc->kv_segments > 1) {
+            return false;
+        }
         const auto& group_sizes = desc->quantization_attributes.group_sizes;
         const bool per_channel_kv = desc->is_kv_compressed && !group_sizes.empty() && group_sizes.back() == 1;
         const auto is_supported_kv_precision = [&is_supported_precision, per_channel_kv](const ov::element::Type& dt) {

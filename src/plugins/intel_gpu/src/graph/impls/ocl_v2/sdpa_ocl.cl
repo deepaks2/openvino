@@ -47,6 +47,29 @@ extern void __builtin_IB_lsc_prefetch_global_uchar(const __global uchar *base, i
 #    error "sdpa_ocl.cl: sdpa_ocl_hpg_pa_prefill.cl was not inlined"
 #  endif
 #else
+#ifndef KV_SEGS
+#define KV_SEGS 1
+#endif
+#if KV_SEGS > 1
+// Multi-KV segments ("Multi-KV segments" in the docs): segment s's value of a per-segment quantity, a0 for segment 0.
+// The arguments past KV_SEGS are dropped unexpanded, so they may name what is not declared.
+#  if KV_SEGS == 2
+#    define KV_SEG_PICK(s, a0, a1, a2, a3) ((s) == 0 ? (a0) : (a1))
+#  elif KV_SEGS == 3
+#    define KV_SEG_PICK(s, a0, a1, a2, a3) ((s) == 0 ? (a0) : (s) == 1 ? (a1) : (a2))
+#  elif KV_SEGS == 4
+#    define KV_SEG_PICK(s, a0, a1, a2, a3) ((s) == 0 ? (a0) : (s) == 1 ? (a1) : (s) == 2 ? (a2) : (a3))
+#  else
+#    error "sdpa_ocl.cl: KV_SEGS must be 1..4"
+#  endif
+#  if IS_PAGED_ATTENTION || IS_CAUSAL || defined(KV_COMPRESSED) || V_TRANSPOSED || SG8 || defined(HAS_SINK_INPUT) || PLAIN_KV_U4
+#    error "sdpa_ocl.cl: KV_SEGS > 1 needs plain, non-causal, uncompressed SDPA on SG16 without a sink or a transposed V"
+#  endif
+// Only segment 0 carries the tensor mask.
+#  define SEG_MASKED (seg == 0)
+#else
+#  define SEG_MASKED 1
+#endif
 __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE)))
 __attribute__((reqd_work_group_size(SUBGROUP_SIZE, sg_per_wg, 1)))
 KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
@@ -58,6 +81,18 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
         const global QRY_DATA_T *Vc,
 #endif
     global OUTPUT_TYPE *A,
+#if KV_SEGS > 1
+        const global KEY_DATA_T *K1,
+        const global VAL_DATA_T *V1,
+#endif
+#if KV_SEGS > 2
+        const global KEY_DATA_T *K2,
+        const global VAL_DATA_T *V2,
+#endif
+#if KV_SEGS > 3
+        const global KEY_DATA_T *K3,
+        const global VAL_DATA_T *V3,
+#endif
 #if IS_PAGED_ATTENTION
         const __global INPUT3_TYPE* subsequence_begins,
     #if !IS_PREFILL
@@ -277,6 +312,18 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
     K += KEY_OFF(b1_k, b0_kv, 0, 0) + INPUT1_OFFSET;
     V += VAL_OFF(b1_v, b0_kv, 0, 0) + INPUT2_OFFSET;
     A += DST_OFF(b1, b0, 0, 0, 0);
+#  if KV_SEGS > 1
+    K1 += b1_k * KEY1_S0 + b0_kv * KEY1_S1 + KEY1_OFFSET;
+    V1 += b1_v * VAL1_S0 + b0_kv * VAL1_S1 + VAL1_OFFSET;
+#  endif
+#  if KV_SEGS > 2
+    K2 += b1_k * KEY2_S0 + b0_kv * KEY2_S1 + KEY2_OFFSET;
+    V2 += b1_v * VAL2_S0 + b0_kv * VAL2_S1 + VAL2_OFFSET;
+#  endif
+#  if KV_SEGS > 3
+    K3 += b1_k * KEY3_S0 + b0_kv * KEY3_S1 + KEY3_OFFSET;
+    V3 += b1_v * VAL3_S0 + b0_kv * VAL3_S1 + VAL3_OFFSET;
+#  endif
 #endif
 #if SG8 && !defined(KV_COMPRESSED)
     // k_tile_dword reads K one dword (2 head dims) per lane with a block read, which needs an even row pitch and a 4 B
@@ -503,6 +550,65 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
                                    K_zp,
     #endif
                                    k_ch_base, d, sg_j0_kq, (int)lane);
+#endif
+
+#if KV_SEGS > 1
+    // One online softmax per K/V segment over the staged Q: each segment runs the key loop below on its own K/V and
+    // key count, is normalized by its own sum, and is added to O_acc. The per-segment state (the K/V pointers, row
+    // pitches, key count and 2D block surfaces) shadows the segment-0 names the loop reads.
+    const int k_seg0 = k;
+    const global KEY_DATA_T *K_seg0 = K;
+    const global VAL_DATA_T *V_seg0 = V;
+    float8 O_acc[sv_score_blocks][sv_value_blocks];
+    #pragma unroll
+    for (int r = 0; r < sv_score_blocks; ++r)
+        #pragma unroll
+        for (int cd = 0; cd < sv_value_blocks; ++cd)
+            O_acc[r][cd] = (float8)0.0f;
+
+    for (int seg = 0; seg < KV_SEGS; ++seg) {
+    if (seg > 0) {
+        // The previous segment's last reads of S_max_slm / S_slm / S_sum_slm are behind its final key-loop barrier and
+        // the normalization; this barrier orders the reset before the next maxima.
+        for (int qi = sg_ij * SUBGROUP_SIZE + lane; qi < kq_wg_tile_queries; qi += sg_per_wg * SUBGROUP_SIZE)
+            S_max_slm[qi] = -INFINITY;
+        #pragma unroll
+        for (int qb = 0; qb < kq_query_blocks; ++qb) {
+            S_max_tile[qb] = -INFINITY;
+            S_sum_tile[qb] = 0.0f;
+        }
+        #pragma unroll
+        for (int r = 0; r < sv_score_blocks; ++r)
+            #pragma unroll
+            for (int cd = 0; cd < sv_value_blocks; ++cd)
+                A_tile[r][cd] = (float8)0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const int k = KV_SEG_PICK(seg, k_seg0, KV_SEG1_LEN, KV_SEG2_LEN, KV_SEG3_LEN);
+    const global KEY_DATA_T *K = KV_SEG_PICK(seg, K_seg0, K1, K2, K3);
+    const global VAL_DATA_T *V = KV_SEG_PICK(seg, V_seg0, V1, V2, V3);
+    const uint ldk = KV_SEG_PICK(seg, KEY_S2, KEY1_S2, KEY2_S2, KEY3_S2);
+    const uint ldv = KV_SEG_PICK(seg, VAL_S2, VAL1_S2, VAL2_S2, VAL3_S2);
+    const int KD_h = k, KD_p = (int)ldk * (int)sizeof(KEY_DATA_T);
+    const int VD_h = k, VD_p = (int)ldv * (int)sizeof(VAL_DATA_T);
+    #if USE_2D_BLOCK_IO_KV
+    const global KEY_DATA_T *K_b2d = K;
+    const global VAL_DATA_T *V_b2d = V;
+    int KD_w_b2d = KD_w, VD_w_b2d = VD_w;
+    int KD_x0 = 0, VD_x0 = 0;
+        #if BLOCK2D_KV_BASE_FIXUP
+    {
+        const uint k_prem = (uint)(as_long(K) & 63);
+        const uint v_prem = (uint)(as_long(V) & 63);
+        K_b2d = (const global KEY_DATA_T *)((const global char *)K - k_prem);
+        V_b2d = (const global VAL_DATA_T *)((const global char *)V - v_prem);
+        KD_w_b2d = KD_w + (int)k_prem;
+        VD_w_b2d = VD_w + (int)v_prem;
+        KD_x0 = (int)(k_prem / sizeof(KEY_DATA_T));
+        VD_x0 = (int)(v_prem / sizeof(VAL_DATA_T));
+    }
+        #endif
+    #endif
 #endif
 
 #if IS_PA_MIXED
@@ -877,7 +983,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
         for (int ii = 0; ii < kq_sg_tile_keys / SUBGROUP_SIZE; ++ii) {
             const int key = key_base + ii * SUBGROUP_SIZE + lane;
             #if WITH_ATTN_MASK
-                if (MASK_IS_PER_KEY)
+                if (MASK_IS_PER_KEY && SEG_MASKED)
                     mask_tile[ii] = (key < k) ? msk[MSK_OFF(0, 0, 0, key)] : (half)0.0f;
                 else
                     mask_tile[ii] = (half)0.0f;
@@ -904,7 +1010,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 
         #if WITH_ATTN_MASK
             float16 mask_full[kq_query_blocks][kq_sg_tile_keys / MASK_VEC_KEYS];
-            if (MASK_IS_FULL_2D)
+            if (MASK_IS_FULL_2D && SEG_MASKED)
                 FUNC_CALL(mask_tile_2d)(OPTIONAL_SHAPE_INFO_TENSOR mask_full, msk, iscale, mask_sat, wg_j0, sg_j0_kq, lane,
                                         key_base);
         #endif
@@ -976,6 +1082,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
                         if (MASK_IS_PER_KEY) {
                             s += sub_group_broadcast(mask_tile_float[mask_idx], SDPA_MASK_LANE);
                         } else if (MASK_IS_FULL_2D) {
+                            if (SEG_MASKED)
 #if MASK_VEC_KEYS == SUBGROUP_SIZE
                             s += mask_full[qb][mask_idx][mask_lane];
 #elif SG8 && defined(NEG_SG8) && NEG_SG8 == 5
@@ -984,7 +1091,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #else
                             s += mask_full[qb][key_rel / MASK_VEC_KEYS][key_rel % MASK_VEC_KEYS];
 #endif
-                        } else if (query < q && key < k) {
+                        } else if (SEG_MASKED && query < q && key < k) {
                             const int mask_query = (MSK_D2 == 1) ? 0 : query;
                             const int mask_key = (MSK_D3 == 1) ? 0 : key;
                             s += SDPA_SAT_MASK(MASK_TO_FLOAT(msk[MSK_OFF(0, 0, mask_query, mask_key)]) * iscale, mask_sat);
@@ -1207,10 +1314,10 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             // loaded-ahead V of the unrolled loop spill): there blocks past k_chunk read in-bounds V and add 0.
             if (cp * DPAS_K >= k_chunk)
                 continue;
-#elif CAUSAL_TILE_SKIP && IS_CAUSAL
+#elif CAUSAL_TILE_SKIP && (IS_CAUSAL || KV_SEGS > 1)
             // Every score of this block is exactly 0 (a masked key) for this subgroup's rows: skip its S_slm / V reads
-            // and DPAS. Uniform; the barriers stay outside. Causal only: a non-causal stage takes CAUSAL_TILE_SKIP for
-            // its KQ branch alone (add_prefill_pipeline_jit()).
+            // and DPAS. Uniform; the barriers stay outside. Causal, or past a short K/V segment's last key: other
+            // non-causal stages take CAUSAL_TILE_SKIP for their KQ branch alone (add_prefill_pipeline_jit()).
             if (k0 + cp * DPAS_K >= min(k_tile_end, sv_sg_causal_k))
                 continue;
 #endif
@@ -1387,6 +1494,19 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             A_tile[r][cd] *= v_sc_ch[cd];
 #endif
     }
+#if KV_SEGS > 1
+    #pragma unroll
+    for (int r = 0; r < sv_score_blocks; ++r)
+        #pragma unroll
+        for (int cd = 0; cd < sv_value_blocks; ++cd)
+            O_acc[r][cd] += A_tile[r][cd];
+    }  // segment loop
+    #pragma unroll
+    for (int r = 0; r < sv_score_blocks; ++r)
+        #pragma unroll
+        for (int cd = 0; cd < sv_value_blocks; ++cd)
+            A_tile[r][cd] = O_acc[r][cd];
+#endif
 
 #if PLAIN_V_U4_PERMUTED
     // Lane L of value block cd holds column V_COMP_COLUMN(sg_j0_sv, cd, L), every other column of a 32-column window.

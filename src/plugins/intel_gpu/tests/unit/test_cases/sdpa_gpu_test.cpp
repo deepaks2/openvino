@@ -757,6 +757,16 @@ TEST(sdpa_gpu_causal_mask, prefill_32q_8kv_512q_2048kv_d64) {
     run_sdpa_causal_mask(1, 32, 8, 512, 2048, 64, true, {false, 5e-3f, 4.0f});
 }
 
+// d_max 64 static causal stages with at most 16 keys (the 16 x 16 single-subgroup tile on both sides): upper-left
+// q == k and lower-right with fewer queries than keys.
+TEST(sdpa_gpu_causal_mask, prefill_static_upper_left_16q_16kv_16seq_d64) {
+    run_sdpa_causal_mask(1, 16, 16, 16, 16, 64, false, {true, 2e-3f, 4.0f});
+}
+
+TEST(sdpa_gpu_causal_mask, prefill_static_16q_4kv_13q_16kv_d64) {
+    run_sdpa_causal_mask(1, 16, 4, 13, 16, 64, true, {true, 2e-3f, 4.0f});
+}
+
 // d_max 512 causal stages (Xe2 f16: the table tile of the plain d_max 512 tiling, no causal tile skip) against the
 // explicit-mask reference (the masked PA PREFILL workgroup) and the host reference: static lower-right with an unaligned
 // offset, a shape-agnostic 16-query step.
@@ -884,6 +894,25 @@ TEST(sdpa_gpu_noncausal_tail, dynamic_head40_8q_8kv_333q_1037kv) {
 
 TEST(sdpa_gpu_noncausal_tail, dynamic_mask_16q_16kv_333q_1037kv_d64) {
     run_sdpa_noncausal_vs_ref(16, 16, 333, 1037, 64, true, true);
+}
+
+// d_max 64 static stages with at most 16 keys (Xe2 f16: one 16-key x 16-query subgroup tile per key block, 8 query
+// subgroups from 128 queries): a temporal-attention step (16 x 16), a cross-attention prompt over 16 keys whose queries
+// end inside a 128-query workgroup, keys ending inside the subgroup with a 2D mask, and GQA over 2 keys.
+TEST(sdpa_gpu_noncausal_tail, static_40q_40kv_16seq_d64) {
+    run_sdpa_noncausal_vs_ref(40, 40, 16, 16, 64, false, false);
+}
+
+TEST(sdpa_gpu_noncausal_tail, static_8q_8kv_333q_16kv_d64) {
+    run_sdpa_noncausal_vs_ref(8, 8, 333, 16, 64, false, false);
+}
+
+TEST(sdpa_gpu_noncausal_tail, static_mask_16q_16kv_77q_5kv_d64) {
+    run_sdpa_noncausal_vs_ref(16, 16, 77, 5, 64, false, true);
+}
+
+TEST(sdpa_gpu_noncausal_tail, static_8q_2kv_200q_2kv_d64) {
+    run_sdpa_noncausal_vs_ref(8, 2, 200, 2, 64, false, false);
 }
 
 // d_max 512 (Xe2 f16, solve_plain_prefill_d512_tiling(): the table tile without a mask, the 256-key x 64-query PA

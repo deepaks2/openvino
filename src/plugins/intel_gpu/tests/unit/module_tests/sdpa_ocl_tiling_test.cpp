@@ -99,7 +99,7 @@ std::string describe(const SDPAOclTilingRequest& r) {
 }
 
 // Every stage at heads 64-512, with the inputs the plain-SDPA tilings read (cache, mask, V order, a static shape the
-// mirror tile takes).
+// mirror tile takes, a static d_max 64 shape with at most 16 keys).
 std::vector<SDPAOclTilingRequest> stage_requests() {
     std::vector<SDPAOclTilingRequest> out;
     for (const size_t h : {64, 96, 128, 256, 512}) {
@@ -131,6 +131,10 @@ std::vector<SDPAOclTilingRequest> stage_requests() {
                             r.q_len = 1024;
                             r.n_keys = 4096;
                             out.push_back(r);
+                            if (h == 64) {  // the few-keys tile (PlainPrefillD64FewKeys)
+                                r.n_keys = 16;
+                                out.push_back(r);
+                            }
                         }
                     }
                 }
@@ -214,6 +218,43 @@ TEST(SdpaOclTiling, DecodeTuningByArch) {
             const bool expect = s.xe3_tuned && arch >= gpu_arch::xe3;
             EXPECT_EQ(t.sg_per_wg, expect ? 4u : 0u) << "arch " << static_cast<int>(arch);
             EXPECT_EQ(t.prefetch_dist, expect ? 0 : -1) << "arch " << static_cast<int>(arch);
+        }
+    }
+}
+
+// A static f16 plain PREFILL at d_max 64 with at most 16 keys takes one 16 x 16 subgroup tile per key block (8 query
+// subgroups from 128 queries) on every arch with a tuned tiling; more keys, a shape-agnostic stage or another head keep
+// the 128-key workgroup.
+TEST(SdpaOclTiling, PlainPrefillD64FewKeys) {
+    for (const auto arch : {gpu_arch::xe2, gpu_arch::xe3, gpu_arch::xe3p}) {
+        for (const size_t h : {40, 64, 128}) {
+            for (const bool mask : {false, true}) {
+                for (const int64_t q_len : {16, 96, 128, 2560}) {
+                    for (const int64_t n_keys : {16, 32}) {
+                        for (const bool agnostic : {false, true}) {
+                            SDPAOclTilingRequest r;
+                            r.k_head_size = h;
+                            r.v_head_size = h;
+                            r.stage = SDPAOclTilingStage::plain_prefill;
+                            r.f16_qkv = true;
+                            r.mask_input = mask;
+                            r.shape_agnostic = agnostic;
+                            r.q_len = q_len;
+                            r.n_keys = n_keys;
+                            SCOPED_TRACE(describe(r) + " arch " + std::to_string(static_cast<int>(arch)) + " q " + std::to_string(q_len) + " k " +
+                                         std::to_string(n_keys));
+                            SDPAOclTilingInfo t;
+                            ASSERT_TRUE(sdpa_ocl_describe_tiling(arch, r, t));
+                            expect_valid_tiling(t, pow2_ceil(h), 128u * 1024);
+                            const bool few_keys = pow2_ceil(h) == 64 && !agnostic && n_keys <= 16;
+                            EXPECT_EQ(t.kq_sg_per_wg_keys == 1 && t.kq_sg_tile_keys == 16 && t.kq_sg_tile_queries == 16, few_keys);
+                            if (few_keys) {
+                                EXPECT_EQ(t.kq_sg_per_wg_queries, q_len >= 128 ? 8 : 1);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

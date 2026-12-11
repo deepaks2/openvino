@@ -433,10 +433,25 @@ bool solve_xe2_plain_mirror_tiling(gpu_arch arch, size_t d_max, size_t vd_max, c
 // 32-key x 32-query subgroup tiles, 4 x 2 subgroups, 256 GRF, with the PA PREFILL loop changes and, on a non-causal
 // stage, the KQ branch (add_prefill_pipeline_jit()); with one: the table tile with those loop changes. The choice reads
 // the op's mask input, never a query or key count, so the compiled stage and its dispatch (shape-agnostic or not) agree
-// ("Plain-SDPA PREFILL tiling (d_max 64)" in the docs). False (also with SDPA_OCL_PLAIN_D64=0): keep the bare table.
+// ("Plain-SDPA PREFILL tiling (d_max 64)" in the docs). A static stage with at most 16 keys (e.g. temporal attention)
+// instead takes one 16-key x 16-query subgroup tile per key block: the 128-key workgroup would leave >= 7/8 of its
+// key subgroups idle. False (also with SDPA_OCL_PLAIN_D64=0): keep the bare table.
 bool solve_xe2_plain_prefill_d64_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
     if (d_max != 64 || vd_max != 64 || !shape.f16_qkv || env_int("SDPA_OCL_PLAIN_D64", 1) == 0) {
         return false;
+    }
+    if (!shape.shape_agnostic && shape.n_keys > 0 && shape.n_keys <= 16) {
+        sdpa_ocl_config_t s;
+        s.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+        s.kq_sg_tile_keys = 16;
+        s.kq_sg_tile_queries = 16;
+        s.kq_sg_per_wg_keys = 1;
+        s.kq_sg_per_wg_queries = shape.q_len >= 128 ? 8 : 1;
+        s.micro_math = false;  // plain SDPA never emits MICRO_MATH
+        if (solve_sv_split(s, vd_max) && tiling_fits_device(arch, d_max, s)) {
+            config = s;
+            return true;
+        }
     }
     sdpa_ocl_config_t t;
     if (shape.mask_input) {

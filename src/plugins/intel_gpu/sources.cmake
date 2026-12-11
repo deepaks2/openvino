@@ -180,6 +180,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/einsum_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/expand_broadcast_reshape_sdpa_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_convert_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_geglu_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_horizontal_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fc_per_layer_scaling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fold_activation_transpose.cpp

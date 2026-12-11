@@ -108,6 +108,7 @@
 #include "plugin/transformations/dynamic_quantize_fully_connected.hpp"
 #include "plugin/transformations/dynamic_same_padding_fusion.hpp"
 #include "plugin/transformations/fc_convert_fusion.hpp"
+#include "plugin/transformations/fc_geglu_fusion.hpp"
 #include "plugin/transformations/fc_horizontal_fusion.hpp"
 #include "plugin/transformations/fold_activation_transpose.hpp"
 #include "plugin/transformations/fuse_avg_down.hpp"
@@ -1964,6 +1965,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         const bool disable_horizontal_fc_fusion = GPU_DEBUG_VALUE_OR(config.get_disable_horizontal_fc_fusion(), false);
         const bool disable_fc_swiglu_fusion = GPU_DEBUG_VALUE_OR(config.get_disable_fc_swiglu_fusion(), false);
+
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
+        // GEGLU gate/up projections are merged into one FC, which computes the gated product with micro GEMMs
+        if (!disable_fc_swiglu_fusion && device_info.supports_immad && infer_precision == ov::element::f16 &&
+            device_info.arch >= cldnn::gpu_arch::xe_hpg && cldnn::query_microkernels_supported(m_context->get_engine(), config)) {
+            manager.register_pass<ov::intel_gpu::FullyConnectedGEGLUFusion>();
+        }
+#endif
 
         // Ternary (u2) checkpoints on the TernOCL path run faster with gate/up merged into
         // one FC followed by the SwiGLU primitive.

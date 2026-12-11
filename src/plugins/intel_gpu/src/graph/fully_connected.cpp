@@ -160,7 +160,6 @@ layout fully_connected_inst::calc_output_layout(fully_connected_node const& node
     for (const auto& f : fused_prims) {
         if (f.is_type<swiglu>()) {
             OPENVINO_ASSERT(fused_prims.size() == 1, "[GPU] Other operation is fused in addition to swiglu!");
-            OPENVINO_ASSERT(fused_prims[0].typed_desc<swiglu>()->glu_type == ov::op::internal::GLU::GluType::Swish);
             ov::PartialShape out_pshape = f.get_output_layout().get_partial_shape();
             GPU_DEBUG_TRACE_DETAIL << impl_param.desc->id << " fused with swiglu so override with its output layout: " << out_pshape.to_string()
                                     << std::endl;
@@ -240,7 +239,6 @@ std::vector<layout> fully_connected_inst::calc_output_layouts(fully_connected_no
     if (has_swiglu) {
         ov::op::internal::GLU swiglu_op;
         OPENVINO_ASSERT(fused_prims.size() == 1);
-        OPENVINO_ASSERT(fused_prims[0].typed_desc<swiglu>()->glu_type == ov::op::internal::GLU::GluType::Swish);
         swiglu_op.set_axis(fused_prims[0].typed_desc<swiglu>()->axis);
         swiglu_op.set_split_lengths(fused_prims[0].typed_desc<swiglu>()->glu_stride);
         swiglu_op.set_glu_type(fused_prims[0].typed_desc<swiglu>()->glu_type);

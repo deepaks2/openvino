@@ -60,6 +60,9 @@
 #if OV_GPU_WITH_CM
 #include "impls/cm/fully_connected_woq_u2.hpp"
 #endif
+#if OV_GPU_WITH_OCL
+#include "impls/ocl_v2/fc_geglu_micro.hpp"
+#endif
 
 using namespace cldnn;
 
@@ -210,10 +213,11 @@ void prepare_primitive_fusing::fuse_reorders(program &p) {
 
 void prepare_primitive_fusing::fuse_swiglu(program &p) {
     bool disable_fc_swiglu_fusion = GPU_DEBUG_VALUE_OR(p.get_config().get_disable_fc_swiglu_fusion(), false);
-    // Apply only for high performant GPU
-    if (disable_fc_swiglu_fusion || p.get_engine().get_device_info().execution_units_count < 128) {
+    if (disable_fc_swiglu_fusion) {
         return;
     }
+    // Swish GLU fusions apply only for high performant GPU
+    const bool fuse_swish = p.get_engine().get_device_info().execution_units_count >= 128;
 
     const bool supports_immad = p.get_engine().get_device_info().supports_immad;
 
@@ -231,12 +235,24 @@ void prepare_primitive_fusing::fuse_swiglu(program &p) {
         if (node->get_dependencies().size() > 1) {
             continue;
         }
-        if (swiglu_prim->glu_type != ov::op::internal::GLU::GluType::Swish ||
-            (swiglu_prim->axis != -1 && swiglu_prim->axis != static_cast<int64_t>(node->get_output_layout(false).get_partial_shape().size()) - 1)) {
+        auto& dep_node = node->get_dependency(0);
+
+        // FC + GEGLU fusion, computed by the micro-GEMM based FC impl only
+        if (swiglu_prim->glu_type != ov::op::internal::GLU::GluType::Swish) {
+#if OV_GPU_WITH_OCL
+            if (dep_node.is_type<fully_connected>() && dep_node.get_users().size() == 1 && !dep_node.is_output() && dep_node.get_fused_primitives().empty() &&
+                ov::intel_gpu::ocl::FullyConnectedGegluMicro::supports(dep_node.as<fully_connected>(), *swiglu_prim)) {
+                GPU_DEBUG_TRACE_DETAIL << node->id() << " : fuse geglu to FC " << dep_node.id() << std::endl;
+                p.fuse_nodes(dep_node, *node, &fusing_history);
+            }
+#endif
             continue;
         }
 
-        auto& dep_node = node->get_dependency(0);
+        if (!fuse_swish ||
+            (swiglu_prim->axis != -1 && swiglu_prim->axis != static_cast<int64_t>(node->get_output_layout(false).get_partial_shape().size()) - 1)) {
+            continue;
+        }
 
         // FC + SwiGLU fusion (non-systolic platforms only)
         if (!supports_immad && dep_node.is_type<fully_connected>()) {

@@ -5,6 +5,7 @@
 #include "primitive_inst.h"
 #include "registry.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
+#include "intel_gpu/primitives/swiglu.hpp"
 #include "intel_gpu/runtime/device.hpp"
 
 
@@ -12,6 +13,7 @@
     #include "impls/onednn/fully_connected_onednn.hpp"
 #endif
 #if OV_GPU_WITH_OCL
+    #include "impls/ocl_v2/fc_geglu_micro.hpp"
     #include "impls/ocl_v2/ternocl_int2/fully_connected_ternocl_int2.hpp"
 #endif
 
@@ -35,29 +37,40 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
         return node.as<fully_connected>().get_primitive()->hadamard_block == 0;
     };
 
+    // Only FullyConnectedGegluMicro computes a fused GELU-gated GLU.
+    static const auto no_fused_geglu = [](const program_node& node) {
+        const auto& fused = node.get_fused_primitives();
+        return std::none_of(fused.begin(), fused.end(), [](const fused_primitive_desc& f) {
+            return f.is_type<swiglu>() && f.typed_desc<swiglu>()->glu_type != ov::op::internal::GLU::GluType::Swish;
+        });
+    };
+
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::dynamic_shape)
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::static_shape)
         OV_GPU_CREATE_INSTANCE_CM(cm::FullyConnectedWoqU2ImplementationManager, shape_types::any)
-        OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::FullyConnectedImplementationManager, shape_types::static_shape)
+        OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::FullyConnectedImplementationManager, shape_types::static_shape, no_fused_geglu)
         // On Intel GPUs oneDNN implements a matmul with runtime dims only with a reference kernel, so the
         // shape-agnostic impl gives no benefit over the per-shape static impls there.
         OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::FullyConnectedImplementationManager, shape_types::dynamic_shape,
             [](const program_node& node) {
-                return node.get_program().get_engine().get_device_info().vendor_id != INTEL_VENDOR_ID;
+                return node.get_program().get_engine().get_device_info().vendor_id != INTEL_VENDOR_ID && no_fused_geglu(node);
         })
         OV_GPU_GET_INSTANCE_OCL(fully_connected, shape_types::static_shape,
             [](const program_node& node) {
-                return ocl_supports_weights_layout(node) && no_hadamard_input(node);
+                return ocl_supports_weights_layout(node) && no_hadamard_input(node) && no_fused_geglu(node);
         })
         OV_GPU_GET_INSTANCE_OCL(fully_connected, shape_types::dynamic_shape,
             [](const program_node& node) {
                 if (node.can_use(impl_types::onednn))
                     return false;
-                if (!ocl_supports_weights_layout(node) || !no_hadamard_input(node))
+                if (!ocl_supports_weights_layout(node) || !no_hadamard_input(node) || !no_fused_geglu(node))
                     return false;
                 return node.get_output_pshape().size() <= 3;
         })
+        // Accepts only FCs with a fused GEGLU, which no other impl computes. Kept after the stock OCL impls, which
+        // TernOCL falls back to and which are picked when an OCL impl is forced without validation (unit tests).
+        OV_GPU_CREATE_INSTANCE_OCL(ov::intel_gpu::ocl::FullyConnectedGegluMicro, shape_types::static_shape)
     };
 
     return impls;
